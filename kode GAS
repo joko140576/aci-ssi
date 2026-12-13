@@ -1,0 +1,330 @@
+/**
+ * WEB UJIAN TKD + TLMS  (Google Apps Script - API JSON)
+ * Index.html dipanggil dari hosting mana pun lewat URL /exec.
+ * Anti-CORS: GET biasa + POST 'text/plain' (simple request, tanpa preflight).
+ *
+ * FORMAT SHEET SOAL (baris 1 = header, soal mulai baris 2):
+ *   Kolom 2 (B)      = SOAL / pertanyaan
+ *   Kolom 3,4,5,6    = Pilihan A, B, C, D
+ *   Kolom kunci      = Jawaban benar (huruf A/B/C/D atau teks jawaban)
+ *
+ * Kolom dideteksi otomatis dari nama header (soal / pertanyaan, pilihan A-D,
+ * kunci / jawaban). Bila header tidak terbaca, dipakai nomor kolom di CONFIG.
+ */
+
+const CONFIG = {
+  SS_ID: '1E4xQQpHdS7sWB4JFkPPUVsIyASY23zcA3ItzfGGhDfo',
+  GID_TKD: 0,              // Sheet 1 -> soal TKD
+  GID_TLMS: 170026868,     // Sheet 2 -> soal TLMS
+  SHEET_NILAI: 'NILAI',    // dibuat otomatis jika belum ada
+
+  // Cadangan nomor kolom bila header tidak terdeteksi
+  COL_SOAL: 2,             // B
+  COL_PILIHAN_AWAL: 3,     // C  (Pilihan A)
+  COL_PILIHAN_AKHIR: 6,    // F  (Pilihan D)
+  COL_KUNCI: 7,            // G  (Kunci jawaban)
+
+  DURASI_TKD: 60,          // menit
+  DURASI_TLMS: 60,         // menit
+  JUMLAH_TKD: 60,          // TKD hanya 60 soal (diambil acak dari bank soal). 0 = semua
+  JUMLAH_TLMS: 0,          // 0 = semua soal TLMS
+  BOBOT_TKD: 50,           // persen
+  BOBOT_TLMS: 50,          // persen
+  ACAK_SOAL: true,
+  ACAK_PILIHAN: false,
+  CEGAH_ULANG: true,       // 1 peserta (nama + COU) hanya boleh 1x
+  TAMPIL_NILAI: true,      // tampilkan nilai ke peserta setelah selesai
+
+  GID_HASIL: 960987365,    // sheet yang dibaca menu "Hasil Test"
+  PASS_HASIL: 'adminssi2026' // password admin menu "Hasil Test" -> SILAKAN GANTI
+};
+
+const REGION = ['1','2','3','4','5','6','7','8','9','10'];
+const DIVISI = ['INA','OPR','OPS','HCC','CSI','MBS','SBD','PLM','FRM'];
+
+/* ================= ROUTER API ================= */
+
+function doGet(e) {
+  const p = (e && e.parameter) || {};
+  return route_(p.action, parse_(p.data));
+}
+
+function doPost(e) {
+  let body = {};
+  try { body = JSON.parse(e.postData.contents); } catch (x) {}
+  return route_(body.action, body.data || {});
+}
+
+function parse_(s) { try { return JSON.parse(s || '{}'); } catch (x) { return {}; } }
+
+function route_(action, data) {
+  let out;
+  try {
+    switch (action) {
+      case 'cekPeserta':  out = cekPeserta(data); break;
+      case 'getSoal':     out = getSoal(data.section === 'tkd' ? 'tkd' : 'tlms'); out.ok = true; break;
+      case 'submitUjian': out = submitUjian(data); break;
+      case 'getHasil':    out = getHasil(data); break;
+      default:            out = { ok: true, msg: 'API ujian aktif' };
+    }
+  } catch (err) {
+    out = { ok: false, msg: String(err && err.message || err) };
+  }
+  return ContentService.createTextOutput(JSON.stringify(out))
+    .setMimeType(ContentService.MimeType.JSON);
+}
+
+/* ================= FUNGSI INTI ================= */
+
+function cekPeserta(bio) {
+  const err = validasiBio_(bio);
+  if (err) return { ok: false, msg: err };
+  if (CONFIG.CEGAH_ULANG && sudahUjian_(bio)) {
+    return { ok: false, msg: 'Peserta dengan nama dan COU/Kantor tersebut sudah mengerjakan ujian.' };
+  }
+  return { ok: true };
+}
+
+/** Ambil soal TANPA kunci jawaban. section = 'tkd' | 'tlms' */
+function getSoal(section) {
+  const isTkd = section === 'tkd';
+  const bank = bacaSoal_(isTkd ? CONFIG.GID_TKD : CONFIG.GID_TLMS);
+  const batas = isTkd ? CONFIG.JUMLAH_TKD : CONFIG.JUMLAH_TLMS;
+
+  let list = CONFIG.ACAK_SOAL ? acak_(bank) : bank.slice();
+  if (batas > 0) list = list.slice(0, batas);
+
+  return {
+    durasi: isTkd ? CONFIG.DURASI_TKD : CONFIG.DURASI_TLMS,
+    soal: list.map(function (q) {
+      let opsi = q.opsi.map(function (t, i) { return { i: i, t: t }; });
+      if (CONFIG.ACAK_PILIHAN) opsi = acak_(opsi);
+      return { id: q.id, soal: q.soal, opsi: opsi };
+    })
+  };
+}
+
+/**
+ * payload = { bio, tkd:{ids:[...], jawab:{id:idxPilihan}}, tlms:{...}, mulai, selesai }
+ * Penilaian dilakukan di server; kunci tidak pernah dikirim ke browser.
+ */
+function submitUjian(payload) {
+  const err = validasiBio_(payload && payload.bio);
+  if (err) return { ok: false, msg: err };
+
+  const lock = LockService.getScriptLock();
+  lock.waitLock(30000);
+  try {
+    if (CONFIG.CEGAH_ULANG && sudahUjian_(payload.bio)) {
+      return { ok: false, msg: 'Ujian untuk peserta ini sudah tercatat.' };
+    }
+    const tkd = nilai_(bacaSoal_(CONFIG.GID_TKD), payload.tkd, CONFIG.JUMLAH_TKD);
+    const tlms = nilai_(bacaSoal_(CONFIG.GID_TLMS), payload.tlms, CONFIG.JUMLAH_TLMS);
+    const bobotTotal = CONFIG.BOBOT_TKD + CONFIG.BOBOT_TLMS;
+    const akhir = round2_((tkd.nilai * CONFIG.BOBOT_TKD + tlms.nilai * CONFIG.BOBOT_TLMS) / bobotTotal);
+
+    const b = payload.bio;
+    const durasiMenit = payload.mulai && payload.selesai
+      ? round2_((payload.selesai - payload.mulai) / 60000) : '';
+    sheetNilai_().appendRow([
+      new Date(), clean_(b.nama), "'" + clean_(b.region), clean_(b.divisi), clean_(b.cou),
+      tkd.benar, tkd.dijawab, tkd.total, tkd.nilai,
+      tlms.benar, tlms.dijawab, tlms.total, tlms.nilai,
+      akhir, durasiMenit
+    ]);
+
+    const res = { ok: true, tampil: CONFIG.TAMPIL_NILAI };
+    if (CONFIG.TAMPIL_NILAI) { res.tkd = tkd; res.tlms = tlms; res.akhir = akhir; }
+    return res;
+  } finally {
+    lock.releaseLock();
+  }
+}
+
+/** Rekap hasil untuk menu "Hasil Test" (khusus admin). */
+function getHasil(data) {
+  if (String((data && data.password) || '') !== CONFIG.PASS_HASIL) {
+    return { ok: false, msg: 'Password admin salah.' };
+  }
+  const ss = ss_();
+  const sh = ss.getSheets().filter(function (s) { return s.getSheetId() === CONFIG.GID_HASIL; })[0]
+    || ss.getSheetByName(CONFIG.SHEET_NILAI);
+  if (!sh || sh.getLastRow() < 2) return { ok: true, hasil: [] };
+
+  const all = sh.getDataRange().getValues();
+  const H = all[0].map(function (h) { return clean_(h).toLowerCase(); });
+  const kolom = function (pola, label) {
+    const i = H.findIndex(function (h) { return pola.test(h); });
+    if (i < 0) throw new Error('Kolom "' + label + '" tidak ada di sheet ' + sh.getName());
+    return i;
+  };
+  const cNama = kolom(/^nama( pegawai)?$/, 'Nama');
+  const cTkd = kolom(/^nilai tkd$/, 'Nilai TKD');
+  const cTlms = kolom(/^nilai tlms$/, 'Nilai TLMS');
+  const cAkhir = kolom(/^(nilai|hasil) akhir/, 'Nilai Akhir');
+
+  return {
+    ok: true,
+    hasil: all.slice(1)
+      .filter(function (r) { return clean_(r[cNama]); })
+      .map(function (r) {
+        return { nama: clean_(r[cNama]), tkd: r[cTkd], tlms: r[cTlms], akhir: r[cAkhir] };
+      })
+  };
+}
+
+/* ================= BACA & NILAI SOAL ================= */
+
+function ss_() { return SpreadsheetApp.openById(CONFIG.SS_ID); }
+
+function sheetByGid_(gid) {
+  const found = ss_().getSheets().filter(function (s) { return s.getSheetId() === Number(gid); })[0];
+  if (!found) throw new Error('Sheet dengan gid ' + gid + ' tidak ditemukan');
+  return found;
+}
+
+/** Tentukan kolom soal, pilihan, dan kunci dari header (dengan cadangan nomor kolom). */
+function petaKolom_(headers) {
+  const H = headers.map(function (s) { return String(s === undefined || s === null ? '' : s).trim().toLowerCase(); });
+
+  let soal = CONFIG.COL_SOAL;
+  const iS = H.findIndex(function (h) { return /soal|pertanyaan|question/.test(h) && !/^(no|nomor)\b/.test(h); });
+  if (iS >= 0) soal = iS + 1;
+
+  let kunci = CONFIG.COL_KUNCI;
+  let iK = H.findIndex(function (h) { return /kunci|\bkey\b|answer/.test(h); });
+  if (iK < 0) iK = H.findIndex(function (h) { return /^jawaban( benar)?$/.test(h); });
+  if (iK >= 0) kunci = iK + 1;
+
+  let opsi = [];
+  H.forEach(function (h, i) {
+    if (i + 1 === kunci || i + 1 === soal) return;
+    if (/^(pilihan|opsi|option|jawaban)?\s*[.:]?\s*[a-e]$/.test(h)) opsi.push(i + 1);
+  });
+  if (opsi.length < 2) {
+    opsi = [];
+    for (let c = CONFIG.COL_PILIHAN_AWAL; c <= CONFIG.COL_PILIHAN_AKHIR; c++) {
+      if (c !== kunci && c !== soal) opsi.push(c);
+    }
+  }
+  return { soal: soal, kunci: kunci, opsi: opsi };
+}
+
+/** Baca bank soal: [{id, soal, opsi:[...], kunci:index}] ; id = nomor baris */
+function bacaSoal_(gid) {
+  const sh = sheetByGid_(gid);
+  const lastRow = sh.getLastRow();
+  if (lastRow < 2) return [];
+  const lastCol = Math.max(sh.getLastColumn(), CONFIG.COL_KUNCI);
+  const all = sh.getRange(1, 1, lastRow, lastCol).getValues();
+  const m = petaKolom_(all[0]);
+  const out = [];
+
+  for (let r = 1; r < all.length; r++) {
+    const row = all[r];
+    const soal = String(row[m.soal - 1] === undefined ? '' : row[m.soal - 1]).trim();
+    if (!soal) continue;
+
+    const opsi = m.opsi.map(function (c) {
+      return String(row[c - 1] === undefined ? '' : row[c - 1]).trim();
+    });
+    while (opsi.length && !opsi[opsi.length - 1]) opsi.pop();
+
+    const raw = String(row[m.kunci - 1] === undefined ? '' : row[m.kunci - 1]).trim();
+    let kunci = -1;
+    const mh = raw.match(/^(?:pilihan|opsi|option|jawaban)?\s*([A-Ea-e])\s*[.)]?$/i);
+    if (mh) {
+      kunci = mh[1].toUpperCase().charCodeAt(0) - 65;
+    } else {
+      kunci = opsi.findIndex(function (t) { return t.toLowerCase() === raw.toLowerCase(); });
+    }
+    out.push({ id: r + 1, soal: soal, opsi: opsi, kunci: kunci });
+  }
+  return out;
+}
+
+function nilai_(bank, sec, batas) {
+  const jawab = (sec && sec.jawab) || {};
+  let ids = sec && Array.isArray(sec.ids) ? sec.ids.map(String) : null;
+  if (ids && batas > 0) ids = ids.slice(0, batas);
+
+  const total = batas > 0 ? Math.min(batas, bank.length) : bank.length;
+  let benar = 0, dijawab = 0;
+
+  bank.forEach(function (q) {
+    if (ids && ids.indexOf(String(q.id)) === -1) return;
+    const j = jawab[q.id];
+    if (j !== undefined && j !== null && j !== '') {
+      dijawab++;
+      if (Number(j) === q.kunci) benar++;
+    }
+  });
+  return { benar: benar, dijawab: dijawab, total: total, nilai: total ? round2_(benar / total * 100) : 0 };
+}
+
+/* ================= SHEET NILAI & VALIDASI ================= */
+
+function sheetNilai_() {
+  let sh = ss_().getSheetByName(CONFIG.SHEET_NILAI);
+  if (!sh) {
+    sh = ss_().insertSheet(CONFIG.SHEET_NILAI);
+    sh.appendRow([
+      'Timestamp', 'Nama', 'Region', 'Divisi', 'COU/Kantor',
+      'TKD Benar', 'TKD Dijawab', 'TKD Total Soal', 'Nilai TKD',
+      'TLMS Benar', 'TLMS Dijawab', 'TLMS Total Soal', 'Nilai TLMS',
+      'Nilai Akhir (Gabungan)', 'Durasi (menit)'
+    ]);
+    sh.getRange(1, 1, 1, 15).setFontWeight('bold').setBackground('#1a73e8').setFontColor('#ffffff');
+    sh.setFrozenRows(1);
+    sh.getRange('C:C').setNumberFormat('@');
+  }
+  return sh;
+}
+
+function sudahUjian_(bio) {
+  const sh = ss_().getSheetByName(CONFIG.SHEET_NILAI);
+  if (!sh || sh.getLastRow() < 2) return false;
+  const vals = sh.getRange(2, 2, sh.getLastRow() - 1, 4).getValues(); // B..E
+  const nama = clean_(bio.nama).toLowerCase();
+  const cou = clean_(bio.cou).toLowerCase();
+  return vals.some(function (r) {
+    return String(r[0]).trim().toLowerCase() === nama && String(r[3]).trim().toLowerCase() === cou;
+  });
+}
+
+function validasiBio_(b) {
+  if (!b) return 'Biodata kosong.';
+  if (!clean_(b.nama) || clean_(b.nama).length < 3) return 'Nama wajib diisi (min. 3 karakter).';
+  if (REGION.indexOf(String(b.region)) === -1) return 'Region tidak valid.';
+  if (DIVISI.indexOf(String(b.divisi)) === -1) return 'Divisi tidak valid.';
+  if (!clean_(b.cou)) return 'Nama COU/Kantor wajib diisi.';
+  return '';
+}
+
+function clean_(s) { return String(s === undefined || s === null ? '' : s).replace(/\s+/g, ' ').trim(); }
+function round2_(n) { return Math.round(n * 100) / 100; }
+
+function acak_(arr) {
+  const a = arr.slice();
+  for (let i = a.length - 1; i > 0; i--) {
+    const j = Math.floor(Math.random() * (i + 1));
+    const t = a[i]; a[i] = a[j]; a[j] = t;
+  }
+  return a;
+}
+
+/* ================= DIAGNOSA (jalankan manual dari editor) =================
+ * Pilih fungsi cekStruktur lalu klik Run, buka View > Logs.
+ * Menampilkan kolom yang terbaca dan contoh 2 soal pertama dari tiap sheet. */
+function cekStruktur() {
+  [['TKD', CONFIG.GID_TKD], ['TLMS', CONFIG.GID_TLMS]].forEach(function (x) {
+    const sh = sheetByGid_(x[1]);
+    const m = petaKolom_(sh.getRange(1, 1, 1, Math.max(sh.getLastColumn(), CONFIG.COL_KUNCI)).getValues()[0]);
+    const bank = bacaSoal_(x[1]);
+    Logger.log('== ' + x[0] + ' (' + sh.getName() + ') ==');
+    Logger.log('Kolom soal=' + m.soal + ', pilihan=' + m.opsi.join(',') + ', kunci=' + m.kunci);
+    Logger.log('Jumlah soal terbaca: ' + bank.length);
+    Logger.log('Soal tanpa kunci valid: ' + bank.filter(function (q) { return q.kunci < 0; }).length);
+    bank.slice(0, 2).forEach(function (q) { Logger.log(JSON.stringify(q)); });
+  });
+}
